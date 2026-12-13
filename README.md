@@ -1,38 +1,113 @@
 # PDF Extractor
 
-A full-stack document processing platform. Upload PDFs, extract their text content via a background worker, and view results through a React dashboard.
+A full-stack document processing platform for uploading PDF files, extracting their text in the background, and viewing the extracted results through a React dashboard.
+
+## What the application does
+
+- **User accounts:** users can register and log in with a JWT-issued session.
+- **PDF uploads:** authenticated users upload PDF files from the dashboard.
+- **Document isolation:** each document belongs to a user, and document APIs restrict access to the owning user.
+- **Background processing:** uploaded files create database-backed processing jobs that are handled by a hosted worker.
+- **Text extraction:** PdfPig reads and extracts text from PDF files stored in Supabase Storage.
+- **Processing status:** the UI can show `Pending`, `Processing`, `Completed`, or `Failed` states.
+- **Real-time updates:** SignalR sends `JobStatusChanged` events to the signed-in user's group.
+- **Retries and recovery:** the worker retries failed jobs and requeues jobs whose processing lease expires.
+- **Original file download:** authenticated users can download the source PDF associated with their document.
+- **Health checks:** database, storage, and combined diagnostics endpoints are available for deployment monitoring.
 
 ## Architecture
 
 ```
-client/                        # React 19 + Vite + Tailwind frontend
-DocumentProcessing.Api/        # ASP.NET Core 10 Web API + background worker
-DocumentProcessing.Api.Tests/  # xUnit integration test suite
-.github/workflows/ci-cd.yml    # GitHub Actions CI/CD pipeline
+Browser / React Dashboard
+  │ HTTPS / JSON
+  ▼
+ASP.NET Core API
+  ├── AuthController       — register and login
+  ├── DocumentsController  — upload, list, status, result, and download
+  ├── ProcessingHub        — real-time SignalR updates
+  └── DocumentProcessingWorker
+       │
+       ├── PostgreSQL      — users, documents, jobs, and extracted results
+       └── Supabase Storage — original PDF files
 ```
 
 **Request flow**
 
-```
-Browser (React)
-  → ASP.NET Core API  (JWT auth, REST endpoints)
-  → PostgreSQL        (documents, jobs, results)
-  → Supabase Storage  (raw PDF files)
-  → Background Worker (PdfPig text extraction)
-  → SignalR Hub       (real-time processing status to browser)
-```
+1. A user registers or logs in.
+2. The client sends JWT authentication data with API requests.
+3. Uploading a PDF saves the original file to Supabase Storage.
+4. PostgreSQL receives a document record and a `Pending` processing job.
+5. The background worker claims the oldest eligible job with a database row lock.
+6. It downloads the PDF from storage and uses PdfPig to extract text.
+7. The extracted text and final job state are saved in PostgreSQL.
+8. The worker sends a SignalR update to `user-{userId}`, and the React UI refreshes the result.
 
 ## Tech stack
 
 | Layer | Technology |
 |---|---|
-| Frontend | React 19, React Router 7, Tailwind CSS 4, shadcn/ui, SignalR client |
-| API | ASP.NET Core 10, Entity Framework Core 10, Npgsql |
-| PDF processing | PdfPig |
-| Database | PostgreSQL 17 |
-| File storage | Supabase Storage |
-| Auth | JWT (HS256) |
-| CI/CD | GitHub Actions → Render |
+| Frontend | React 19, React Router 7, TypeScript, Tailwind CSS 4, shadcn/ui, Microsoft SignalR |
+| API | ASP.NET Core 10, ASP.NET Core Controllers, Minimal health endpoints |
+| Data access | Entity Framework Core 10, Npgsql, PostgreSQL 17 |
+| PDF processing | PdfPig 0.1.16 |
+| File storage | Supabase Storage via HTTP |
+| Authentication | JWT bearer authentication, ASP.NET Identity password hasher |
+| Real-time messaging | ASP.NET Core SignalR |
+| Testing | xUnit, WebApplicationFactory, real PostgreSQL |
+| Build and deployment | Docker, Docker Compose, GitHub Actions, Render |
+
+## API overview
+
+Document endpoints require a valid JWT bearer token. JWTs are sent by the React client in the `Authorization: Bearer <token>` header. The SignalR hub also accepts `access_token` as a query parameter.
+
+### Authentication
+
+| Method | Route | Description |
+|---|---|---|
+| `POST` | `/api/auth/register` | Creates a user account |
+| `POST` | `/api/auth/login` | Validates credentials and returns a JWT |
+
+### Documents
+
+| Method | Route | Description |
+|---|---|---|
+| `GET` | `/api/documents` | Lists documents owned by the signed-in user |
+| `POST` | `/api/documents` | Uploads a PDF and creates a processing job |
+| `GET` | `/api/documents/{id}` | Returns document metadata owned by the signed-in user |
+| `GET` | `/api/documents/{id}/status` | Returns the processing job state and error message |
+| `GET` | `/api/documents/{id}/result` | Returns the extracted text |
+| `GET` | `/api/documents/{id}/file` | Downloads the original PDF |
+
+Example upload request:
+
+```bash
+curl -X POST http://localhost:5116/api/documents \
+  -H "Authorization: Bearer <jwt>" \
+  -F "file=@document.pdf"
+```
+
+### Health and diagnostics
+
+| Route | Purpose |
+|---|---|
+| `/api/health` | Basic process health |
+| `/api/health/database` | PostgreSQL connectivity |
+| `/api/health/storage` | Supabase Storage connectivity |
+| `/api/health/diagnostics` | Combined database and storage status |
+
+## Background job behavior
+
+Processing jobs are stored in PostgreSQL rather than kept only in memory. This makes them safe across API or worker restarts.
+
+- A new upload starts in `Pending` status.
+- The worker uses `FOR UPDATE SKIP LOCKED` so concurrent workers do not claim the same job.
+- A claimed job has a five-minute processing lease.
+- If processing succeeds, the result is saved and the job becomes `Completed`.
+- If processing throws an exception, the job is requeued or marked `Failed` according to retry information.
+- If a worker disappears while processing, expired leases are recovered on the next worker cycle.
+- Completed processing results are updated rather than duplicated if a job is retried or reprocessed.
+
+The worker polls for eligible jobs every five seconds. Set `Worker__Enabled=false` when running an API instance that should not process jobs.
 
 ## Local development
 
